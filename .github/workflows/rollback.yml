@@ -59,18 +59,23 @@ jobs:
             fi
           done
 
-      - name: Bajar compose.yml e init.sql del commit elegido
+      # Checkout de main (código confiable) sólo para la acción del smoke test.
+      - name: Bajar la acción del smoke test
         uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.sha }}
-          sparse-checkout: |
-            .github
-            deploy
-            tp2/backend/db
+          sparse-checkout: .github
 
-      # Mismo deploy que deploy-prod (ci.yml), pero con el sha del input.
-      - name: Copiar compose.yml e init.sql al directorio de PROD
-        run: cp deploy/compose.yml tp2/backend/db/init.sql /opt/ingsoft3-tp6/prod/
+      # De ese commit se bajan SÓLO los dos archivos de datos del deploy (no se
+      # hace checkout de código del sha que escribe una persona). El sha ya se
+      # validó arriba: 40 hex y con sus imágenes publicadas.
+      - name: Copiar compose.yml e init.sql del commit elegido al directorio de PROD
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          RAW="https://raw.githubusercontent.com/${{ github.repository }}/$SHA"
+          curl -fsS "$RAW/deploy/compose.yml"         -o /opt/ingsoft3-tp6/prod/compose.yml
+          curl -fsS "$RAW/tp2/backend/db/init.sql"    -o /opt/ingsoft3-tp6/prod/init.sql
 
       - name: docker compose pull (bajar las imágenes sha-${{ inputs.sha }})
         working-directory: /opt/ingsoft3-tp6/prod

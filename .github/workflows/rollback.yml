@@ -19,9 +19,8 @@ on:
 
 jobs:
   rollback-prod:
-    runs-on: [self-hosted, tp6-vps]   # runner en el propio VPS (ver deploy/README.md)
-    # Mismo environment que deploy-prod: también pide aprobación y usa la key de
-    # PROD (la única que puede desplegar PROD en el VPS).
+    runs-on: [self-hosted, tp6-vps]   # runner instalado en el VPS
+    # Mismo environment que deploy-prod: también pide aprobación.
     environment:
       name: production
       url: https://prod.testingwebapp.site
@@ -60,21 +59,37 @@ jobs:
             fi
           done
 
-      - name: Bajar la acción de despliegue
+      - name: Bajar compose.yml e init.sql del commit elegido
         uses: actions/checkout@v6
         with:
-          sparse-checkout: .github
+          ref: ${{ inputs.sha }}
+          sparse-checkout: |
+            .github
+            deploy
+            tp2/backend/db
 
-      # Mismo despliegue + smoke que deploy-prod, pero con el sha del input: el
-      # smoke exige que /api/health informe version == ese sha.
-      - name: Desplegar en PROD el sha elegido y hacer smoke test
-        uses: ./.github/actions/deploy-vps
+      # Mismo deploy que deploy-prod (ci.yml), pero con el sha del input.
+      - name: Copiar compose.yml e init.sql al directorio de PROD
+        run: cp deploy/compose.yml tp2/backend/db/init.sql /opt/ingsoft3-tp6/prod/
+
+      - name: docker compose pull (bajar las imágenes sha-${{ inputs.sha }})
+        working-directory: /opt/ingsoft3-tp6/prod
+        env:
+          IMAGE_TAG: ${{ inputs.sha }}
+        run: docker compose -p tp6-prod --env-file .env -f compose.yml pull
+
+      - name: docker compose up (levantar PROD con la versión anterior)
+        working-directory: /opt/ingsoft3-tp6/prod
+        env:
+          IMAGE_TAG: ${{ inputs.sha }}
+        run: docker compose -p tp6-prod --env-file .env -f compose.yml up -d --remove-orphans --wait --wait-timeout 180
+
+      # El smoke exige que /api/health informe version == ese sha.
+      - name: Smoke test de PROD
+        uses: ./.github/actions/smoke-test
         with:
           url: https://prod.testingwebapp.site
           sha: ${{ inputs.sha }}
-          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}     # la key del environment "production"
-          host: ${{ vars.VPS_HOST }}
-          known-hosts: ${{ vars.VPS_KNOWN_HOSTS }}
 
       - name: Medir cuánto tardó el rollback
         env:

@@ -1,8 +1,8 @@
 # ============================================================================
 # Despliegue del ERP en el VPS (TP6 - Continuous Delivery)
 #
-# UN solo archivo para DOS entornos. El VPS lo baja de GitHub en el sha exacto
-# que se despliega y lo levanta con un nombre de proyecto distinto por entorno:
+# UN solo archivo para DOS entornos. El job de deploy (ci.yml) lo copia del
+# commit exacto que se despliega y lo levanta con un proyecto distinto por entorno:
 #
 #   IMAGE_TAG=<sha> docker compose -p tp6-qa   --env-file .env -f compose.yml pull
 #   IMAGE_TAG=<sha> docker compose -p tp6-qa   --env-file .env -f compose.yml up -d --wait
@@ -16,7 +16,7 @@
 #   Por eso no hay container_name: lo arma compose con el nombre del proyecto.
 # - Se despliega por IMAGEN (la que CI verificó y publicó con tag sha-<sha>),
 #   no se reconstruye nada en el VPS.
-# - init.sql tiene que estar al lado de este archivo en el VPS (es la copia de
+# - init.sql tiene que estar al lado de este archivo en el VPS (el job copia
 #   tp2/backend/db/init.sql). MySQL lo corre solo la primera vez, con el
 #   volumen vacío.
 # - Nada publica puertos hacia afuera salvo el frontend, y solo en 127.0.0.1:

@@ -1,0 +1,45 @@
+# Smoke test después de un deploy: lo usan deploy-qa, deploy-prod (ci.yml) y el
+# rollback (rollback.yml). Pasa solo si, por la URL pública, el entorno
+# responde con ESTE commit, la base está y el front sirve.
+name: Smoke test
+description: Espera a que la URL sirva el commit desplegado (health + versión + base + front).
+
+inputs:
+  url:
+    description: URL pública del entorno (p.ej. https://qa.testingwebapp.site)
+    required: true
+  sha:
+    description: Commit que se acaba de desplegar (40 hex)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Smoke test (espera a que el entorno conteste con ESTE commit)
+      shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        SHA: ${{ inputs.sha }}
+      run: |
+        for i in $(seq 1 30); do
+          HEALTH=""
+          VERSION=""
+          if HEALTH=$(curl -fsS --max-time 10 "$URL/api/health"); then
+            VERSION=$(jq -r '.version // empty' <<<"$HEALTH" 2>/dev/null || true)
+          fi
+          if [ -z "$HEALTH" ]; then
+            echo "[$i/30] /api/health no responde 200"
+          elif [ "$VERSION" != "$SHA" ]; then
+            echo "[$i/30] /api/health responde la versión '${VERSION:-?}', se espera $SHA"
+          elif ! curl -fsS --max-time 10 -o /dev/null "$URL/api/health/db"; then
+            echo "[$i/30] /api/health/db no responde 200 (la base o el esquema no están)"
+          elif ! curl -fsS --max-time 10 -o /dev/null "$URL/"; then
+            echo "[$i/30] / (frontend) no responde 200"
+          else
+            echo "$URL sirve el commit $SHA: health, base y frontend OK"
+            exit 0
+          fi
+          sleep 20
+        done
+        echo "::error::Smoke test fallido: $URL no quedó sirviendo el commit $SHA con health, base y frontend OK después de 30 intentos (~10 min)"
+        exit 1

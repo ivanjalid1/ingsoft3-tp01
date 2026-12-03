@@ -156,49 +156,58 @@ jobs:
           cache-to: type=gha,mode=max,scope=frontend
 
   # ---------------------------------------------------------------------------
-  # TP6 · Despliegue continuo a QA.
-  # needs + if = cadena con compuertas: solo corre en push a main y solo si los
-  # dos builds (tests + coverage + publicación de imagen) terminaron en verde.
-  # En un PR este job aparece como "skipped": no despliega nada sin merge.
+  # Deploy continuo a QA (fallback local de la guía: self-hosted runner +
+  # docker compose como QA/PROD).
   #
-  # Runner: los jobs que hablan con el VPS (deploy-qa, integracion, e2e,
-  # deploy-prod y el rollback) corren en un runner self-hosted INSTALADO EN EL
-  # PROPIO VPS (etiqueta tp6-vps). Desde los runners de GitHub algunas IPs de
-  # Azure no llegaban nunca al VPS (4 cortes en TP7: timeouts de SSH/HTTPS sin
-  # rastro en los logs del servidor). El runner self-hosted sale él a buscar
-  # los trabajos a GitHub (conexión saliente), así que esa ruta deja de existir.
-  # Los builds siguen en ubuntu-latest: no tocan el VPS y corren también en PRs.
+  # El runner self-hosted está INSTALADO EN EL VPS, así que el deploy es
+  # simplemente correr docker compose ahí, en este mismo job:
+  #   1. copiar compose.yml e init.sql de ESTE commit a /opt/ingsoft3-tp6/qa
+  #   2. docker compose pull  → baja de GHCR las imágenes sha-<commit>
+  #   3. docker compose up    → reemplaza los contenedores y espera healthy
+  #   4. smoke test           → /api/health tiene que devolver version == sha
+  # Las contraseñas (.env) quedan en el VPS, fuera del repo.
+  #
+  # Solo corre en push a main y si los dos builds (tests + coverage + imagen
+  # publicada) quedaron verdes. En un PR aparece "skipped".
   # ---------------------------------------------------------------------------
   deploy-qa:
-    runs-on: [self-hosted, tp6-vps]   # runner en el propio VPS (ver deploy/README.md)
+    runs-on: [self-hosted, tp6-vps]   # runner instalado en el VPS
     needs: [build-backend, build-frontend]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    # environment qa: los secrets/vars de este job salen del entorno "qa" (la key
-    # SSH de QA no existe para ningún otro job) y GitHub guarda el historial de
-    # despliegues con su URL.
     environment:
       name: qa
       url: https://qa.testingwebapp.site
     permissions:
       contents: read
+    env:
+      DIR: /opt/ingsoft3-tp6/qa          # .env de QA + compose.yml + init.sql
+      PROYECTO: tp6-qa                   # nombre del proyecto compose (contenedores, red, volumen)
+      IMAGE_TAG: ${{ github.sha }}       # compose.yml usa sha-${IMAGE_TAG} para las dos imágenes
     steps:
-      # La acción compuesta vive en el repo: hay que bajarla primero. Alcanza con
-      # .github (sparse): este job no construye nada, solo despliega imágenes.
-      - name: Bajar la acción de despliegue
+      - name: Bajar compose.yml, init.sql y el smoke test de este commit
         uses: actions/checkout@v6
         with:
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            deploy
+            tp2/backend/db
 
-      # Despliegue + smoke test (ver .github/actions/deploy-vps/action.yml).
-      # El sha va EXPLÍCITO: QA recibe exactamente el commit que pasó las compuertas.
-      - name: Desplegar en QA el commit verificado y hacer smoke test
-        uses: ./.github/actions/deploy-vps
+      - name: Copiar compose.yml e init.sql al directorio de QA
+        run: cp deploy/compose.yml tp2/backend/db/init.sql "$DIR/"
+
+      - name: docker compose pull (bajar las imágenes sha-${{ github.sha }})
+        working-directory: ${{ env.DIR }}
+        run: docker compose -p "$PROYECTO" --env-file .env -f compose.yml pull
+
+      - name: docker compose up (levantar QA y esperar healthy)
+        working-directory: ${{ env.DIR }}
+        run: docker compose -p "$PROYECTO" --env-file .env -f compose.yml up -d --remove-orphans --wait --wait-timeout 180
+
+      - name: Smoke test de QA
+        uses: ./.github/actions/smoke-test
         with:
           url: https://qa.testingwebapp.site
           sha: ${{ github.sha }}
-          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}     # la key del environment "qa"
-          host: ${{ vars.VPS_HOST }}
-          known-hosts: ${{ vars.VPS_KNOWN_HOSTS }}
 
   # ---------------------------------------------------------------------------
   # TP7 · Pruebas contra QA como compuerta antes de PROD.
@@ -230,7 +239,7 @@ jobs:
   # artifact de cada job.
   # ---------------------------------------------------------------------------
   integracion:
-    runs-on: [self-hosted, tp6-vps]   # runner en el propio VPS (ver deploy/README.md)
+    runs-on: [self-hosted, tp6-vps]   # runner instalado en el VPS
     needs: deploy-qa
     timeout-minutes: 15
     permissions:
@@ -295,7 +304,7 @@ jobs:
           if-no-files-found: ignore
 
   e2e:
-    runs-on: [self-hosted, tp6-vps]   # runner en el propio VPS (ver deploy/README.md)
+    runs-on: [self-hosted, tp6-vps]   # runner instalado en el VPS
     needs: integracion
     timeout-minutes: 20
     permissions:
@@ -374,12 +383,11 @@ jobs:
   # bien en QA y pasó las pruebas contra QA.
   # ---------------------------------------------------------------------------
   deploy-prod:
-    runs-on: [self-hosted, tp6-vps]   # runner en el propio VPS (ver deploy/README.md)
+    runs-on: [self-hosted, tp6-vps]   # runner instalado en el VPS
     needs: e2e
     # environment production: tiene "required reviewers", así que el workflow se
     # PAUSA acá hasta que alguien autorizado apruebe en la pestaña Actions. Recién
-    # entonces el job arranca y recibe los secrets del entorno production (la key
-    # SSH de PROD no existe para ningún otro job ni entorno).
+    # entonces el job arranca y toca PROD.
     environment:
       name: production
       url: https://prod.testingwebapp.site
@@ -393,19 +401,36 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+    # Igual que deploy-qa pero en el directorio y el proyecto de PROD. El sha es
+    # el de ESTA corrida (github.sha), no "lo último de main": aprobar la
+    # corrida A despliega A aunque mientras tanto se haya mergeado B. Es la
+    # MISMA imagen sha-<commit> que ya pasó QA, integración y e2e.
+    env:
+      DIR: /opt/ingsoft3-tp6/prod        # .env de PROD (con SENTRY_DSN) + compose.yml + init.sql
+      PROYECTO: tp6-prod
+      IMAGE_TAG: ${{ github.sha }}
     steps:
-      - name: Bajar la acción de despliegue
+      - name: Bajar compose.yml, init.sql y el smoke test de este commit
         uses: actions/checkout@v6
         with:
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            deploy
+            tp2/backend/db
 
-      # El sha es el de ESTA corrida (github.sha), no "lo último de main": aprobar
-      # la corrida A despliega A aunque mientras tanto se haya mergeado B.
-      - name: Desplegar en PROD el commit aprobado y hacer smoke test
-        uses: ./.github/actions/deploy-vps
+      - name: Copiar compose.yml e init.sql al directorio de PROD
+        run: cp deploy/compose.yml tp2/backend/db/init.sql "$DIR/"
+
+      - name: docker compose pull (bajar las imágenes sha-${{ github.sha }})
+        working-directory: ${{ env.DIR }}
+        run: docker compose -p "$PROYECTO" --env-file .env -f compose.yml pull
+
+      - name: docker compose up (levantar PROD y esperar healthy)
+        working-directory: ${{ env.DIR }}
+        run: docker compose -p "$PROYECTO" --env-file .env -f compose.yml up -d --remove-orphans --wait --wait-timeout 180
+
+      - name: Smoke test de PROD
+        uses: ./.github/actions/smoke-test
         with:
           url: https://prod.testingwebapp.site
           sha: ${{ github.sha }}
-          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}     # la key del environment "production": solo puede desplegar PROD
-          host: ${{ vars.VPS_HOST }}
-          known-hosts: ${{ vars.VPS_KNOWN_HOSTS }}

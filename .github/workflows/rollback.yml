@@ -19,9 +19,8 @@ on:
 
 jobs:
   rollback-prod:
-    runs-on: [self-hosted, tp6-vps]   # runner en el propio VPS (ver deploy/README.md)
-    # Mismo environment que deploy-prod: también pide aprobación y usa la key de
-    # PROD (la única que puede desplegar PROD en el VPS).
+    runs-on: [self-hosted, tp6-vps]   # runner instalado en el VPS
+    # Mismo environment que deploy-prod: también pide aprobación.
     environment:
       name: production
       url: https://prod.testingwebapp.site
@@ -60,21 +59,42 @@ jobs:
             fi
           done
 
-      - name: Bajar la acción de despliegue
+      # Checkout de main (código confiable) sólo para la acción del smoke test.
+      - name: Bajar la acción del smoke test
         uses: actions/checkout@v6
         with:
           sparse-checkout: .github
 
-      # Mismo despliegue + smoke que deploy-prod, pero con el sha del input: el
-      # smoke exige que /api/health informe version == ese sha.
-      - name: Desplegar en PROD el sha elegido y hacer smoke test
-        uses: ./.github/actions/deploy-vps
+      # De ese commit se bajan SÓLO los dos archivos de datos del deploy (no se
+      # hace checkout de código del sha que escribe una persona). El sha ya se
+      # validó arriba: 40 hex y con sus imágenes publicadas.
+      - name: Copiar compose.yml e init.sql del commit elegido al directorio de PROD
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          RAW="https://raw.githubusercontent.com/${{ github.repository }}/$SHA"
+          curl -fsS "$RAW/deploy/compose.yml"         -o /opt/ingsoft3-tp6/prod/compose.yml
+          curl -fsS "$RAW/tp2/backend/db/init.sql"    -o /opt/ingsoft3-tp6/prod/init.sql
+
+      - name: docker compose pull (bajar las imágenes sha-${{ inputs.sha }})
+        working-directory: /opt/ingsoft3-tp6/prod
+        env:
+          IMAGE_TAG: ${{ inputs.sha }}
+        run: docker compose -p tp6-prod --env-file .env -f compose.yml pull
+
+      - name: docker compose up (levantar PROD con la versión anterior)
+        working-directory: /opt/ingsoft3-tp6/prod
+        env:
+          IMAGE_TAG: ${{ inputs.sha }}
+        run: docker compose -p tp6-prod --env-file .env -f compose.yml up -d --remove-orphans --wait --wait-timeout 180
+
+      # El smoke exige que /api/health informe version == ese sha.
+      - name: Smoke test de PROD
+        uses: ./.github/actions/smoke-test
         with:
           url: https://prod.testingwebapp.site
           sha: ${{ inputs.sha }}
-          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}     # la key del environment "production"
-          host: ${{ vars.VPS_HOST }}
-          known-hosts: ${{ vars.VPS_KNOWN_HOSTS }}
 
       - name: Medir cuánto tardó el rollback
         env:

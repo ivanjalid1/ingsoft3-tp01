@@ -1,4 +1,4 @@
-> **Enlaces rápidos:** [Enlaces del TP6](#enlaces-de-este-tp) · [Enlaces del TP7](#enlaces-del-tp7) · [Enlaces del TP8](#enlaces-del-tp8) · [Enlaces del TP9](#enlaces-del-tp9)
+> **Enlaces rápidos:** [Enlaces del TP6](#enlaces-de-este-tp) · [Enlaces del TP7](#enlaces-del-tp7) · [Enlaces del TP8](#enlaces-del-tp8) · [Enlaces del TP9](#enlaces-del-tp9) · [Integrador: deploy en el workflow](#integrador-el-deploy-pasa-al-workflow)
 > (cada TP tiene su bloque de enlaces al principio de su sección; las secciones están en orden, TP1 → TP9).
 
 # Decisiones — TP1
@@ -1146,6 +1146,10 @@ Lo que queda, dicho honestamente:
 
 ## 4. Cómo se despliega: environments, secrets y el comando forzado
 
+> **Actualizado para el Integrador:** el deploy por SSH + comando forzado que
+> se describe acá se reemplazó por `docker compose` dentro del workflow. Ver
+> [Integrador: el deploy pasa al workflow](#integrador-el-deploy-pasa-al-workflow).
+
 - **Dos environments en GitHub:** `qa` sin reglas y `production` con
   *required reviewer* `ivanjalid1` (`prevent_self_review` apagado, porque soy el
   único que puede aprobar).
@@ -1964,3 +1968,61 @@ texto. **Cómo lo verifiqué:**
 - La caída: los tiempos del monitor contra los de mi `docker stop` y
   `docker start`.
 
+---
+
+# Integrador: el deploy pasa al workflow
+
+## Qué cambió
+
+Hasta el TP9 el job de deploy hacía `ssh` al VPS mandando sólo el sha, y en el
+VPS un **comando forzado** de `authorized_keys` ejecutaba un `deploy.sh`
+instalado a mano. Funcionaba, pero la lógica del deploy **no estaba en el
+pipeline**: no se podía señalar en `ci.yml` dónde se bajan y se levantan las
+imágenes, y el script del VPS podía desincronizarse del repo.
+
+Ahora uso el **fallback local** que acepta la guía (*self-hosted runner +
+docker compose como QA/PROD*). Como el runner `tp6-vps` ya estaba instalado en
+el VPS desde el TP7, el deploy es directamente `docker compose` en el job:
+
+| Paso | Dónde |
+|---|---|
+| Bajar `compose.yml` e `init.sql` **de este commit** | `actions/checkout` del job |
+| Copiarlos a `/opt/ingsoft3-tp6/<entorno>/` | paso `cp` |
+| `IMAGE_TAG=<sha> docker compose -p tp6-<entorno> pull` | baja de GHCR las imágenes `sha-<commit>` |
+| `docker compose ... up -d --remove-orphans --wait` | reemplaza los contenedores y espera *healthy* |
+| Smoke test | `.github/actions/smoke-test`: `/api/health` con `version == sha`, `/api/health/db`, `/` |
+
+Está en `ci.yml` (`deploy-qa` y `deploy-prod`) y en `rollback.yml`. QA y PROD
+corren **los mismos pasos**; cambian el directorio (`DIR`), el proyecto
+compose (`PROYECTO`) y que PROD está detrás del environment `production` con
+aprobación manual. Los dos usan `IMAGE_TAG: ${{ github.sha }}`: **la misma
+imagen** que pasó QA, integración y e2e.
+
+## Qué se mantiene
+
+- Imagen por commit (`sha-<sha>`), sin rebuild en el VPS.
+- Una base por entorno (proyectos `tp6-qa` / `tp6-prod`, cada uno con su
+  volumen); los volúmenes no se tocaron, así que los datos siguen.
+- Contraseñas, `JWT_SECRET` y `SENTRY_DSN` en el `.env` de cada entorno en el
+  VPS, fuera del repo.
+- Aprobación manual para PROD, `concurrency: deploy-prod`, smoke test.
+
+## La contra, dicha honestamente
+
+El usuario del runner (`tp6runner`) ahora está en el grupo `docker`, que en el
+host equivale a root. Antes, una credencial filtrada sólo podía desplegar un
+sha válido en un entorno; ahora quien logre ejecutar un job en este runner
+puede manejar Docker del VPS. Lo mitigan: los jobs de deploy sólo corren en
+push a `main` (que exige PR con CI verde), y los workflows de forks no corren
+sin mi aprobación. Lo acepté para que el deploy quede **versionado y visible en
+el workflow**, que es lo que se pide mostrar. En un entorno real lo separaría
+con Docker *rootless* y un usuario por entorno.
+
+Borré `deploy/deploy.sh` y `deploy/authorized_keys.example`, y en el VPS
+saqué las dos keys de `tp6deploy`.
+
+**IA.** Usé Claude Code (Anthropic) para reescribir los jobs de deploy, el
+rollback y la documentación, y para los cambios de permisos en el VPS. Lo
+verifiqué con una corrida completa del pipeline (QA → integración → e2e →
+aprobación → PROD) y con `/api/health` de cada entorno devolviendo el sha
+nuevo.
